@@ -109,8 +109,10 @@ def add_to_menu():
 if __name__ == "__main__":
     bootstrap()
 
+import json
 import signal
 import threading
+import time
 
 import numpy as np
 
@@ -252,6 +254,36 @@ class Engine:
         self.procs.append(play)
         self.running = True
         threading.Thread(target=self.loop, args=(rec, play), daemon=True).start()
+        threading.Thread(target=self.watch, args=(source, rec, play), daemon=True).start()
+
+    def pin(self, source, rec, play):
+        """Повертає потоки на місце, якщо система перенесла їх на новий типовий пристрій.
+
+        Інакше після вибору OpenVoice_Mic у системі програма записує саму себе.
+        """
+        targets = (
+            ("source-outputs", "source-output", "sources", "source", rec.pid, source),
+            ("sink-inputs", "sink-input", "sinks", "sink", play.pid, "openvoice"),
+        )
+        for listing, kind, devices, key, pid, wanted in targets:
+            ids = {line.split("\t")[1]: int(line.split("\t")[0])
+                   for line in pactl("list", "short", devices).splitlines()}
+            for stream in json.loads(pactl("-f", "json", "list", listing)):
+                props = stream.get("properties", {})
+                own = props.get("application.process.id") == str(pid)
+                # внутрішній запис самого віртуального мікрофона
+                mic = kind == "source-output" and str(stream.get("owner_module")) == self.modules[1]
+                target = "openvoice.monitor" if mic else wanted
+                if (own or mic) and target in ids and stream[key] != ids[target]:
+                    pactl(f"move-{kind}", str(stream["index"]), target)
+
+    def watch(self, source, rec, play):
+        while self.running:
+            try:
+                self.pin(source, rec, play)
+            except (OSError, ValueError, KeyError, IndexError, subprocess.CalledProcessError):
+                pass  # спробуємо ще раз за мить
+            time.sleep(0.5)
 
     def loop(self, rec, play):
         fx = Effects()
