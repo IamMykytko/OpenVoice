@@ -6,7 +6,7 @@
 
 - **Автор коду:** програму та цей README написав **Claude** (ШІ від Anthropic) на прохання IamMykytko. IamMykytko придумав завдання, формулював вимоги та тестував програму на Linux; код він не писав.
 - **Це безкоштовний аналог Voicemod, але не повноцінна заміна.** Голосів обмежена кількість (56), і це прості звукові фільтри, а не нейромережеве перетворення голосу. Саундборду немає.
-- **Linux-first:** проєкт спочатку розробляється для Linux. Версія для Windows (`openvoice-windows.py`) експериментальна й на справжній Windows не тестувалася.
+- **Linux-first:** проєкт спочатку розробляється для Linux. Версії для Windows (`openvoice-windows.py`) та macOS (`openvoice-macos.py`) експериментальні й на справжніх системах не тестувалися.
 - Імітацій голосів реальних людей у програмі немає.
 
 ## Можливості
@@ -24,7 +24,8 @@
 | PySide6 (Qt 6) | інтерфейс, на Linux рідний Wayland |
 | NumPy | обробка звуку |
 | PipeWire / PulseAudio (`pactl`, `pacat`) | звук і віртуальний мікрофон на Linux |
-| sounddevice (PortAudio, WASAPI) та VB-CABLE | звук і віртуальний мікрофон на Windows |
+| sounddevice (PortAudio) | звук на Windows (WASAPI) та macOS (Core Audio) |
+| VB-CABLE / BlackHole | віртуальний мікрофон на Windows / macOS |
 
 ## Linux: встановлення
 
@@ -72,11 +73,31 @@ chmod +x openvoice.py
 
 Якщо голос не чути, перевір, чи дозволено доступ до мікрофона в налаштуваннях приватності Windows.
 
+## macOS (експериментально)
+
+### Мишкою
+
+1. Встанови Python 3.10+ інсталятором із [python.org](https://www.python.org/downloads/macos/).
+2. Встанови [BlackHole 2ch](https://existential.audio/blackhole/) (безкоштовний віртуальний аудіопристрій з відкритим кодом) і перезавантаж Mac.
+3. Поклади `openvoice-macos.py` в постійну папку. У Finder клацни файл правою кнопкою → «Відкрити за допомогою» → **Python Launcher**.
+4. Дозволь доступ до мікрофона, коли система запитає. Якщо тиша, перевір «Системні параметри» → «Приватність і безпека» → «Мікрофон».
+5. Під час першого запуску зачекай, поки завантажаться бібліотеки (потрібен інтернет).
+
+### Термінал
+
+```bash
+cd ~/Applications/OpenVoice
+chmod +x openvoice-macos.py
+./openvoice-macos.py
+```
+
+У Discord чи грі вибери мікрофон **BlackHole 2ch**. Не роби BlackHole системним пристроєм виводу, інакше «Чути себе» дасть зациклення.
+
 ## Як користуватися
 
 1. Вибери у програмі свій **справжній** мікрофон.
 2. Вибери голос і натисни «Увімкнути».
-3. У Discord чи грі вибери мікрофон **OpenVoice_Mic** (на Windows: **CABLE Output**).
+3. У Discord чи грі вибери мікрофон **OpenVoice_Mic** (на Windows: **CABLE Output**, на macOS: **BlackHole 2ch**).
 4. Щоб почути себе, увімкни «Чути себе». Краще в навушниках, інакше буде свист.
 5. Не закривай програму, поки користуєшся голосом.
 
@@ -102,6 +123,8 @@ rm -r ~/.local/share/openvoice
 ```
 
 **Windows:** видали `openvoice-windows.py` і папку `%LOCALAPPDATA%\OpenVoice`.
+
+**macOS:** видали `openvoice-macos.py` і папку `~/Library/Application Support/OpenVoice`.
 
 ## Відповідальне використання
 
