@@ -1,0 +1,502 @@
+#!/usr/bin/env python3
+"""OpenVoice: зміна голосу в реальному часі для Linux (PipeWire / PulseAudio). 
+
+Copyright (C) 2026 Микита
+SPDX-License-Identifier: GPL-3.0-or-later
+
+This program is free software: you can redistribute it and/or modify
+it under the terms of the GNU General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+This program is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+GNU General Public License for more details.
+
+You should have received a copy of the GNU General Public License
+along with this program. If not, see <https://www.gnu.org/licenses/>.
+"""
+# ---------- Самоперевірка та підготовка (до імпорту сторонніх бібліотек) ----------
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+VENV = Path.home() / ".local/share/openvoice/venv"
+CHECK = "import numpy, PySide6.QtWidgets"
+
+
+def notify(text, error=False):
+    """Повідомлення в термінал і вікном, бо з меню термінала не видно."""
+    print(text, file=sys.stderr, flush=True)
+    if shutil.which("kdialog"):
+        cmd = ["kdialog", "--error", text] if error else ["kdialog", "--passivepopup", text, "15"]
+    elif error and shutil.which("zenity"):
+        cmd = ["zenity", "--error", f"--text={text}"]
+    else:
+        cmd = ["notify-send", "OpenVoice", text]
+    if shutil.which(cmd[0]):
+        subprocess.Popen(cmd) if not error else subprocess.run(cmd)
+
+
+def die(text):
+    notify(text, error=True)
+    sys.exit(1)
+
+
+def system_hint():
+    info = {}
+    try:
+        for line in Path("/etc/os-release").read_text().splitlines():
+            key, _, value = line.partition("=")
+            info[key] = value.strip('"')
+    except OSError:
+        pass
+    family = f"{info.get('ID', '')} {info.get('ID_LIKE', '')}".split()
+    for names, command in (
+        (("arch",), "sudo pacman -S --needed libpulse noto-fonts-emoji"),
+        (("debian", "ubuntu"), "sudo apt install pulseaudio-utils python3-venv fonts-noto-color-emoji"),
+        (("fedora", "rhel"), "sudo dnf install pulseaudio-utils google-noto-color-emoji-fonts"),
+    ):
+        if set(names) & set(family):
+            return command
+    return "встанови pactl і pacat (пакет pulseaudio-utils) та модуль venv для Python"
+
+
+def bootstrap():
+    if not sys.platform.startswith("linux"):
+        die("OpenVoice працює лише на Linux.")
+    if sys.version_info < (3, 10):
+        die("Потрібен Python 3.10 або новіший.")
+    if os.geteuid() == 0:
+        die("Не запускай OpenVoice через sudo.")
+    missing = [c for c in ("pactl", "pacat") if not shutil.which(c)]
+    if missing:
+        die(f"Бракує залежностей: {', '.join(missing)}\n\n{system_hint()}")
+    try:
+        exec(CHECK, {})
+        return
+    except ImportError as e:
+        if Path(sys.prefix) == VENV:
+            die(f"Бібліотеки встановлені, але не завантажуються: {e}")
+    python = str(VENV / "bin/python")
+    ready = os.path.exists(python) and not subprocess.run([python, "-c", CHECK], capture_output=True).returncode
+    if not ready:
+        notify("Перший запуск: завантажую бібліотеки, це може тривати кілька хвилин.")
+        try:
+            subprocess.run([sys.executable, "-m", "venv", "--clear", str(VENV)], check=True)
+            subprocess.run([python, "-m", "pip", "install", "PySide6_Essentials", "numpy"], check=True)
+        except (OSError, subprocess.CalledProcessError):
+            die(f"Не вдалося встановити бібліотеки. Перевір інтернет і залежності:\n\n{system_hint()}")
+    os.execv(python, [python, os.path.abspath(__file__), *sys.argv[1:]])
+
+
+def add_to_menu():
+    """Ярлик у меню програм; оновлюється, якщо файл перемістили."""
+    entry = Path.home() / ".local/share/applications/openvoice.desktop"
+    command = f'"{sys.executable}" "{os.path.abspath(__file__)}"'
+    text = ("[Desktop Entry]\nType=Application\nName=OpenVoice\nComment=Зміна голосу\n"
+            f"Exec={command}\nIcon=audio-input-microphone\nCategories=AudioVideo;Audio;\n")
+    try:
+        entry.parent.mkdir(parents=True, exist_ok=True)
+        entry.write_text(text)
+    except OSError:
+        pass
+
+
+if __name__ == "__main__":
+    bootstrap()
+
+import signal
+import threading
+
+import numpy as np
+
+RATE = 48000
+BLOCK = 512  # ~10.7 мс
+
+
+class Pitch:
+    """Зсув висоти: дві лінії затримки з плавним перехресним переходом."""
+    W, SIZE = 2048, 8192
+
+    def __init__(self):
+        self.buf = np.zeros(self.SIZE)
+        self.pos, self.phase = 0, 0.0
+
+    def __call__(self, x, semitones):
+        n = len(x)
+        idx = self.pos + np.arange(n)
+        self.buf[idx % self.SIZE] = x
+        self.pos += n
+        if semitones == 0:
+            return x
+        step = (1 - 2 ** (semitones / 12)) / self.W
+        phases = self.phase + step * np.arange(n)
+        self.phase = (self.phase + step * n) % 1
+        out = np.zeros(n)
+        for offset in (0.0, 0.5):
+            p = (phases + offset) % 1
+            read = idx - p * self.W - 1
+            i = np.floor(read).astype(int)
+            frac = read - i
+            s = self.buf[i % self.SIZE] * (1 - frac) + self.buf[(i + 1) % self.SIZE] * frac
+            out += s * np.sin(np.pi * p) ** 2
+        return out
+
+
+# назва: (категорія, картинка, колір, опис, параметри)
+# параметри: півтони, «робот» Гц, луна, рація, спотворення, тремтіння, приглушення (до 64)
+CATALOG = {
+    "Звичайний": ("Люди", "🙂", "#64748b", "Твій власний голос без змін", (0,0,0,0,1,0,0)),
+    "Дитина": ("Люди", "🧒", "#f59e0b", "Високий і дзвінкий дитячий голосок", (6,0,0,0,1,0,0)),
+    "Бабуся": ("Люди", "👵", "#ec4899", "Тремтячий голос: «Ти поїв, онучку?»", (3,0,0,0,1,0.9,5)),
+    "Дідусь": ("Люди", "👴", "#a16207", "Хрипкий низький бурчун", (-3,0,0,0,1.5,0.7,8)),
+    "Тоненький": ("Люди", "🎀", "#d946ef", "Трохи вищий за твій", (4,0,0,0,1,0,0)),
+    "Бас": ("Люди", "🧔", "#1d4ed8", "Глибокий солідний голос", (-4,0,0,0,1,0,0)),
+    "Переляканий": ("Люди", "😱", "#7c3aed", "Голос тремтить від жаху", (2,0,0,0,1,1.8,0)),
+    "Сонний": ("Люди", "😴", "#475569", "Глухий, ніби щойно з ліжка", (-2,0,0,0,1,0.3,14)),
+    "Бурундук": ("Тварини", "🐿", "#ea580c", "Дуже швидкий і писклявий", (10,0,0,0,1,0,0)),
+    "Мишеня": ("Тварини", "🐭", "#db2777", "Найтонший писк", (12,0,0,0,1,0,0)),
+    "Комар": ("Тварини", "🦟", "#65a30d", "Настирливе дзижчання", (12,0,0,0,2,1.5,0)),
+    "Папуга": ("Тварини", "🦜", "#16a34a", "Різкий крикливий голос", (8,0,0,0,3,0.4,0)),
+    "Дракон": ("Фентезі", "🐉", "#b91c1c", "Величезний рик із луною", (-10,0,0.35,0,3,0,4)),
+    "Демон": ("Фентезі", "😈", "#991b1b", "Зловісний голос із пекла", (-8,35,0.25,0,3,0,0)),
+    "Орк": ("Фентезі", "👹", "#4d7c0f", "Грубий хрипкий воїн", (-6,0,0,0,4,0,6)),
+    "Гном": ("Фентезі", "🍄", "#c2410c", "Маленький буркотун", (4,0,0,0,2,0,7)),
+    "Велетень": ("Фентезі", "🗿", "#57534e", "Повільний важкий бас", (-7,0,0.15,0,1,0,6)),
+    "Привид": ("Фентезі", "👻", "#6366f1", "Примарне завивання", (2,0,0.65,0,1,1,10)),
+    "Зомбі": ("Фентезі", "🧟", "#3f6212", "Глухе хрипіння", (-5,0,0,0,2.5,1.2,16)),
+    "Робот": ("Фантастика", "🤖", "#0891b2", "Металевий механічний голос", (0,60,0,0,1,0,0)),
+    "Кіборг": ("Фантастика", "🦾", "#334155", "Низький напівмашинний", (-3,90,0,0,2,0,0)),
+    "Прибулець": ("Фантастика", "👽", "#059669", "Дивний інопланетний тембр", (5,180,0.2,0,1,0.5,0)),
+    "Астронавт": ("Фантастика", "🚀", "#4338ca", "Зв'язок із орбітою", (0,0,0.3,1,3,0,0)),
+    "Печера": ("Ефекти", "🦇", "#44403c", "Гучна луна", (0,0,0.55,0,1,0,0)),
+    "Під водою": ("Ефекти", "🐠", "#0369a1", "Булькання з глибини", (-2,0,0.2,0,1,1.8,40)),
+    "За стіною": ("Ефекти", "🧱", "#9a3412", "Ледь чути сусіда", (0,0,0,0,1,0,60)),
+    "Рація": ("Ефекти", "📻", "#166534", "«Прийом, як чути?»", (0,0,0,1,4,0,0)),
+    "Мегафон": ("Ефекти", "📢", "#be123c", "Гучно й перевантажено", (0,0,0.1,1,8,0,0)),
+    "Телефон": ("Ефекти", "📞", "#0f766e", "Вузький звук зі слухавки", (0,0,0,1,1.2,0,0)),
+}
+PRESETS = {name: v[4] for name, v in CATALOG.items()}
+
+
+class Effects:
+    def __init__(self):
+        self.pitch = Pitch()
+        self.t = 0
+        self.echo = np.zeros(int(RATE * 0.18))
+        self.epos = 0
+        self.hist = np.zeros(64)    # для приглушення
+        self.low = np.zeros(11)   # хвости фільтрів рації
+        self.high = np.zeros(119)
+
+    def __call__(self, x, semitones, ring, echo, radio, drive, tremor, muffle):
+        wobble = np.sin(2 * np.pi * 6 * self.t / RATE)  # тремтіння голосу, 6 Гц
+        y = self.pitch(x.astype(np.float64), semitones + tremor * wobble)
+        n = len(y)
+        if ring:
+            y = y * np.sin(2 * np.pi * ring * (self.t + np.arange(n)) / RATE) * 1.4
+        if tremor:
+            y = y * (1 + 0.2 * tremor * np.sin(2 * np.pi * 6 * (self.t + np.arange(n)) / RATE))
+        self.t += n
+        a = np.concatenate([self.hist, y])
+        self.hist = a[-64:]
+        if muffle:
+            y = np.convolve(a[-(n + muffle - 1):], np.ones(muffle) / muffle, "valid")
+        if radio:
+            a = np.concatenate([self.low, y])
+            self.low = a[-11:]
+            y = np.convolve(a, np.ones(12) / 12, "valid")
+            b = np.concatenate([self.high, y])
+            self.high = b[-119:]
+            y = y - np.convolve(b, np.ones(120) / 120, "valid")
+        if drive > 1:
+            y = np.tanh(y * drive) / np.tanh(drive) * 0.7
+        idx = (self.epos + np.arange(n)) % len(self.echo)
+        y = y + self.echo[idx] * echo
+        self.echo[idx] = y
+        self.epos = (self.epos + n) % len(self.echo)
+        return np.clip(y, -1, 1).astype(np.float32)
+
+
+def pactl(*args):
+    return subprocess.run(["pactl", *args], check=True, capture_output=True, text=True).stdout.strip()
+
+
+class Engine:
+    def __init__(self):
+        self.modules, self.procs = [], []
+        self.monitor = None
+        self.settings = (*PRESETS["Звичайний"],)
+        self.running = False
+
+    def load(self, *args):
+        module = pactl("load-module", *args)
+        self.modules.append(module)
+        return module
+
+    def start(self, source):
+        self.load("module-null-sink", "sink_name=openvoice",
+                  "sink_properties=device.description=OpenVoice")
+        self.load("module-remap-source", "master=openvoice.monitor", "source_name=openvoice_mic",
+                  "source_properties=device.description=OpenVoice_Mic")
+        fmt = ["--raw", f"--rate={RATE}", "--channels=1", "--format=float32le", "--latency-msec=20"]
+        rec = subprocess.Popen(["pacat", "--record", f"--device={source}", *fmt],
+                               stdout=subprocess.PIPE, pipesize=4096)
+        self.procs.append(rec)
+        play = subprocess.Popen(["pacat", "--playback", "--device=openvoice", *fmt],
+                                stdin=subprocess.PIPE, pipesize=4096, bufsize=0)
+        self.procs.append(play)
+        self.running = True
+        threading.Thread(target=self.loop, args=(rec, play), daemon=True).start()
+
+    def loop(self, rec, play):
+        fx = Effects()
+        try:
+            while self.running:
+                data = rec.stdout.read(BLOCK * 4)
+                if len(data) < BLOCK * 4:
+                    break
+                play.stdin.write(fx(np.frombuffer(data, np.float32), *self.settings).tobytes())
+        except (OSError, ValueError):
+            pass
+        self.running = False
+
+    def listen(self, on):
+        """Чути себе (краще в навушниках, інакше буде свист)."""
+        if on and not self.monitor:
+            self.monitor = self.load("module-loopback", "source=openvoice.monitor", "latency_msec=30")
+        elif not on and self.monitor:
+            pactl("unload-module", self.monitor)
+            self.modules.remove(self.monitor)
+            self.monitor = None
+
+    def stop(self):
+        self.running = False
+        for p in self.procs:
+            p.terminate()
+        for m in reversed(self.modules):
+            subprocess.run(["pactl", "unload-module", m], capture_output=True)
+        self.procs, self.modules, self.monitor = [], [], None
+
+
+STYLE = """
+QWidget { background: #11111b; color: #cdd6f4; font-size: 15px; }
+QLineEdit, QComboBox { background: #1e1e2e; border: 1px solid #313244; border-radius: 10px; padding: 10px; }
+QPushButton, QToolButton { background: #1e1e2e; border: 2px solid transparent; border-radius: 14px; padding: 10px 16px; }
+QPushButton:hover, QToolButton:hover { background: #313244; }
+QPushButton:checked, QToolButton:checked { border-color: #8b6cff; background: #2b2447; }
+QPushButton#start { background: #7c5cff; color: white; font-weight: bold; padding: 16px; }
+QScrollArea { border: none; }
+QScrollBar:vertical { background: transparent; width: 10px; }
+QScrollBar::handle:vertical { background: #45475a; border-radius: 5px; min-height: 40px; }
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }
+QCheckBox::indicator { width: 18px; height: 18px; border: 2px solid #6c7086; border-radius: 5px; }
+QCheckBox::indicator:checked { background: #7c5cff; border-color: #7c5cff; }
+"""
+
+
+def main():
+    # рідний Wayland; xcb лише як запасний варіант
+    os.environ.setdefault("QT_QPA_PLATFORM", "wayland;xcb")
+    from PySide6.QtCore import QRectF, QSize, Qt, QTimer
+    from PySide6.QtGui import QColor, QFont, QIcon, QLinearGradient, QPainter, QPixmap
+    from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QComboBox, QGridLayout,
+                                   QHBoxLayout, QLabel, QLineEdit, QMessageBox, QPushButton,
+                                   QScrollArea, QSlider, QToolButton, QVBoxLayout, QWidget)
+
+    add_to_menu()
+    app = QApplication(sys.argv)
+    app.setApplicationName("OpenVoice")
+    app.setDesktopFileName("openvoice")
+    app.setStyleSheet(STYLE)
+
+    def fail(text):
+        QMessageBox.critical(None, "OpenVoice", text)
+
+    missing = [c for c in ("pactl", "pacat") if not shutil.which(c)]
+    if missing:
+        return fail("Не знайдено: " + ", ".join(missing))
+    sources = [line.split("\t")[1] for line in pactl("list", "short", "sources").splitlines()]
+    sources = [s for s in sources if not s.endswith(".monitor") and not s.startswith("openvoice")]
+    if not sources:
+        return fail("Мікрофон не знайдено")
+
+    def picture(name, w, h):
+        _, emoji, color, _, _ = CATALOG[name]
+        pix = QPixmap(w, h)
+        pix.fill(Qt.transparent)
+        p = QPainter(pix)
+        p.setRenderHint(QPainter.Antialiasing)
+        grad = QLinearGradient(0, 0, w, h)
+        grad.setColorAt(0, QColor(color).lighter(140))
+        grad.setColorAt(1, QColor(color).darker(180))
+        p.setBrush(grad)
+        p.setPen(Qt.NoPen)
+        p.drawRoundedRect(QRectF(0, 0, w, h), 14, 14)
+        font = QFont()
+        font.setPixelSize(int(h * 0.55))
+        p.setFont(font)
+        p.setPen(QColor("white"))
+        p.drawText(pix.rect(), Qt.AlignCenter, emoji)
+        p.end()
+        return pix
+
+    engine = Engine()
+    win = QWidget()
+    win.setWindowTitle("OpenVoice")
+    win.resize(1240, 840)
+    root = QHBoxLayout(win)
+    root.setContentsMargins(28, 28, 28, 28)
+    root.setSpacing(28)
+    left, side = QVBoxLayout(), QVBoxLayout()
+    left.setSpacing(16)
+    side.setSpacing(14)
+    root.addLayout(left, 1)
+    panel = QWidget()
+    panel.setFixedWidth(320)
+    panel.setLayout(side)
+    side.setContentsMargins(0, 0, 0, 0)
+    root.addWidget(panel)
+
+    title = QLabel("OpenVoice")
+    title.setStyleSheet("font-size: 34px; font-weight: bold;")
+    search = QLineEdit(placeholderText="Пошук голосу…")
+    left.addWidget(title)
+    left.addWidget(search)
+    tabs = QHBoxLayout()
+    left.addLayout(tabs)
+
+    preview, name_label, about = QLabel(), QLabel(), QLabel()
+    name_label.setStyleSheet("font-size: 24px; font-weight: bold;")
+    about.setWordWrap(True)
+    about.setMinimumHeight(48)
+    mic = QComboBox()
+    mic.addItems(sources)
+    mic.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+    default = pactl("get-default-source")
+    if default in sources:
+        mic.setCurrentText(default)
+    pitch_label = QLabel()
+    slider = QSlider(Qt.Horizontal)
+    slider.setRange(-12, 12)
+    hear = QCheckBox("Чути себе (у навушниках)")
+    hear.setEnabled(False)
+    start = QPushButton("Увімкнути", objectName="start")
+    for widget in (preview, name_label, about, pitch_label, slider):
+        side.addWidget(widget)
+    side.addStretch()
+    for widget in (QLabel("Мікрофон"), mic, hear, start):
+        side.addWidget(widget)
+
+    current = ["Звичайний"]
+
+    def apply_pitch(value):
+        pitch_label.setText(f"Висота: {value:+d} півтонів")
+        engine.settings = (value, *PRESETS[current[0]][1:])
+
+    def choose(name):
+        current[0] = name
+        preview.setPixmap(picture(name, 320, 220))
+        name_label.setText(name)
+        about.setText(CATALOG[name][3])
+        slider.setValue(PRESETS[name][0])
+        apply_pitch(slider.value())
+
+    host = QWidget()
+    grid = QGridLayout(host)
+    grid.setSpacing(14)
+    grid.setAlignment(Qt.AlignTop)
+    voices, cards = QButtonGroup(win), {}
+    for name in CATALOG:
+        card = QToolButton(text=name, checkable=True)
+        card.setIcon(QIcon(picture(name, 160, 100)))
+        card.setIconSize(QSize(160, 100))
+        card.setToolButtonStyle(Qt.ToolButtonTextUnderIcon)
+        card.setFixedSize(188, 154)
+        card.setToolTip(CATALOG[name][3])
+        card.clicked.connect(lambda _, n=name: choose(n))
+        voices.addButton(card)
+        cards[name] = card
+
+    category = ["Усі"]
+
+    def refresh():
+        area_width = max(scroll.viewport().width(), 188)
+        columns = max(1, area_width // 202)
+        for card in cards.values():
+            grid.removeWidget(card)
+            card.hide()
+        shown = [n for n in CATALOG if category[0] in ("Усі", CATALOG[n][0])
+                 and search.text().lower() in n.lower()]
+        for i, n in enumerate(shown):
+            grid.addWidget(cards[n], i // columns, i % columns)
+            cards[n].show()
+
+    def pick(cat):
+        category[0] = cat
+        refresh()
+
+    group = QButtonGroup(win)
+    for cat in ["Усі", *dict.fromkeys(v[0] for v in CATALOG.values())]:
+        tab = QPushButton(cat, checkable=True, checked=cat == "Усі")
+        tab.clicked.connect(lambda _, c=cat: pick(c))
+        group.addButton(tab)
+        tabs.addWidget(tab)
+    tabs.addStretch()
+
+    class Scroll(QScrollArea):
+        def resizeEvent(self, event):
+            super().resizeEvent(event)
+            refresh()
+
+    scroll = Scroll(widgetResizable=True)
+    scroll.setWidget(host)
+    left.addWidget(scroll)
+
+    def stopped():
+        engine.stop()
+        start.setText("Увімкнути")
+        hear.setChecked(False)
+        hear.setEnabled(False)
+        mic.setEnabled(True)
+
+    def toggle():
+        if engine.running:
+            return stopped()
+        try:
+            engine.start(mic.currentText())
+        except (OSError, subprocess.CalledProcessError) as e:
+            stopped()
+            return fail(getattr(e, "stderr", None) or str(e))
+        start.setText("■ Зупинити (мікрофон OpenVoice_Mic)")
+        start.setStyleSheet("")
+        hear.setEnabled(True)
+        mic.setEnabled(False)
+
+    def tick():  # ловить обрив звуку та дає Python обробити Ctrl+C
+        if not engine.running and engine.procs:
+            stopped()
+
+    start.clicked.connect(toggle)
+    hear.toggled.connect(lambda on: engine.listen(on) if engine.running else None)
+    slider.valueChanged.connect(apply_pitch)
+    search.textChanged.connect(refresh)
+    timer = QTimer(win)
+    timer.timeout.connect(tick)
+    timer.start(200)
+    signal.signal(signal.SIGINT, lambda *_: app.quit())
+    signal.signal(signal.SIGTERM, lambda *_: app.quit())
+    app.aboutToQuit.connect(engine.stop)
+
+    cards["Звичайний"].setChecked(True)
+    choose("Звичайний")
+    win.show()
+    app.exec()
+
+
+if __name__ == "__main__":
+    main()
