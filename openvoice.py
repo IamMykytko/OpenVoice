@@ -19,6 +19,8 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 """
 # ---------- Самоперевірка та підготовка (до імпорту сторонніх бібліотек) ----------
 import os
+import shlex
+import socket
 import shutil
 import subprocess
 import sys
@@ -106,13 +108,29 @@ def add_to_menu():
         pass
 
 
+SOCKET = os.path.join(os.environ.get("XDG_RUNTIME_DIR") or str(Path.home()), "openvoice.sock")
+
+
+def send(name):
+    """Передає назву звуку запущеній програмі."""
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as client:
+            client.sendto(name.encode(), SOCKET)
+        return True
+    except OSError:
+        return False
+
+
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["--play"] and len(sys.argv) > 2:
+        sys.exit(0 if send(sys.argv[2]) else "OpenVoice не запущено.")
     bootstrap()
 
 import json
 import signal
 import threading
 import time
+import wave
 
 import numpy as np
 
@@ -385,6 +403,240 @@ class Engine:
         self.procs, self.modules, self.monitor = [], [], None
 
 
+# ---------- Саундборд ----------
+DATA = Path.home() / ".local/share/openvoice"
+KEYS_FILE = Path.home() / ".config/openvoice/soundboard.json"
+FORMATS = (".wav", ".ogg", ".flac", ".mp3")
+
+
+def make_sounds():
+    """Вбудовані звуки синтезуються кодом, сторонніх файлів немає."""
+    rng = np.random.default_rng(1)
+
+    def tone(f, d, shape="sine", decay=0.0):
+        t = np.arange(int(RATE * d)) / RATE
+        f = np.linspace(*f, len(t)) if isinstance(f, tuple) else np.full(len(t), f)
+        y = np.sin(2 * np.pi * np.cumsum(f) / RATE)
+        if shape == "square":
+            y = np.sign(y) * 0.6
+        fade = np.minimum(1, np.minimum(t, d - t) / 0.01)
+        return y * fade * np.exp(-decay * t)
+
+    def noise(d, decay):
+        t = np.arange(int(RATE * d)) / RATE
+        return rng.uniform(-1, 1, len(t)) * np.exp(-decay * t)
+
+    gap = np.zeros(RATE // 12)
+    fart = tone((110, 55), 0.8, "square")
+    spring = np.sin(2 * np.pi * np.cumsum(300 + 180 * np.sin(np.arange(RATE) / RATE * 80)) / RATE)
+    cricket = np.concatenate([np.concatenate([tone(4300, 0.03), gap[:1500]]) for _ in range(4)] + [gap * 4])
+    return {
+        "Гудок": np.concatenate([sum(tone(f, d, "square") for f in (370, 466, 554)) / 3
+                                 for d in (0.15, 0.15, 0.7)]),
+        "Бадум-тсс": np.concatenate([tone((180, 90), 0.18, decay=12), gap,
+                                     tone((140, 70), 0.18, decay=12), gap, noise(0.9, 4)]),
+        "Сумний тромбон": np.concatenate([tone(f, d, "square") * 0.7 for f, d in
+                                          ((233, 0.4), (220, 0.4), (208, 0.4), ((196, 170), 1.1))]),
+        "Перемога": np.concatenate([tone(f, d) for f, d in
+                                    ((523, 0.12), (659, 0.12), (784, 0.12), (1047, 0.5))]),
+        "Пук": fart * (rng.uniform(0.2, 1, len(fart))),
+        "Піп": tone(1000, 0.8),
+        "Неправильно": tone(130, 0.7, "square"),
+        "Правильно": tone(1568, 0.9, decay=5),
+        "Лазер": tone((2000, 150), 0.35, "square"),
+        "Пружина": spring * np.exp(-np.arange(RATE) / RATE * 3),
+        "Цвіркуни": np.concatenate([cricket, cricket]),
+        "Оплески": noise(2.5, 0.5) * (rng.random(int(RATE * 2.5)) > 0.93),
+    }
+
+
+def sound_files():
+    """{назва: шлях}: спершу вбудовані, потім свої."""
+    builtin, custom = DATA / "sounds-default", DATA / "sounds"
+    builtin.mkdir(parents=True, exist_ok=True)
+    custom.mkdir(parents=True, exist_ok=True)
+    files = {}
+    for name, y in make_sounds().items():
+        path = builtin / f"{name}.wav"
+        if not path.exists():
+            with wave.open(str(path), "wb") as f:
+                f.setparams((1, 2, RATE, 0, "NONE", ""))
+                f.writeframes((np.clip(y * 0.6, -1, 1) * 32767).astype(np.int16).tobytes())
+        files[name] = path
+    for path in sorted(custom.iterdir()):
+        if path.suffix.lower() in FORMATS:
+            files[path.stem] = path
+    return files
+
+
+class Board:
+    def __init__(self, engine):
+        self.engine, self.procs = engine, []
+        self.volume, self.hear = 70, True
+
+    def play(self, path):
+        if not self.engine.running:
+            return False
+        self.procs = [p for p in self.procs if p.poll() is None]
+        level = f"--volume={self.volume * 65536 // 100}"
+        self.procs.append(subprocess.Popen(["paplay", "--device=openvoice", level, str(path)]))
+        if self.hear and not self.engine.monitor:  # з «Чути себе» звук уже чути
+            self.procs.append(subprocess.Popen(["paplay", level, str(path)]))
+        return True
+
+    def stop(self):
+        for p in self.procs:
+            p.terminate()
+        self.procs = []
+
+
+def soundboard_window(board, parent):
+    from PySide6.QtCore import Qt
+    from PySide6.QtGui import QKeySequence, QShortcut
+    from PySide6.QtWidgets import (QApplication, QCheckBox, QDialog, QDialogButtonBox, QFileDialog,
+                                   QGridLayout, QHBoxLayout, QKeySequenceEdit, QLabel, QMessageBox,
+                                   QPushButton, QScrollArea, QSlider, QVBoxLayout, QWidget)
+
+    try:
+        keys = json.loads(KEYS_FILE.read_text())
+    except (OSError, ValueError):
+        keys = {}
+    win = QWidget(parent, Qt.Window)
+    win.setWindowTitle("OpenVoice: саундборд")
+    win.resize(620, 720)
+    layout = QVBoxLayout(win)
+    status = QLabel("Спершу увімкни OpenVoice у головному вікні.")
+    status.setWordWrap(True)
+    layout.addWidget(status)
+    scroll = QScrollArea(widgetResizable=True)
+    layout.addWidget(scroll)
+    shortcuts = []
+
+    def play(name):
+        path = sound_files().get(name)
+        if not path or not board.play(path):
+            status.setText("Звук не відтворено: увімкни OpenVoice у головному вікні.")
+        else:
+            status.setText(f"▶ {name}")
+
+    def save():
+        KEYS_FILE.parent.mkdir(parents=True, exist_ok=True)
+        KEYS_FILE.write_text(json.dumps(keys, ensure_ascii=False))
+
+    def bind(name):
+        dialog = QDialog(win)
+        dialog.setWindowTitle(name)
+        box = QVBoxLayout(dialog)
+        box.addWidget(QLabel("Натисни комбінацію (порожньо: прибрати)"))
+        edit = QKeySequenceEdit(QKeySequence(keys.get(name, "")))
+        edit.setClearButtonEnabled(True)
+        box.addWidget(edit)
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        box.addWidget(buttons)
+        if dialog.exec():
+            seq = edit.keySequence().toString()
+            for other in [n for n, k in keys.items() if k == seq]:
+                del keys[other]
+            keys[name] = seq
+            if not seq:
+                del keys[name]
+            save()
+            rebuild()
+
+    def copy(name):
+        command = shlex.join([sys.executable, os.path.abspath(__file__), "--play", name])
+        QApplication.clipboard().setText(command)
+        status.setText("Команду скопійовано. KDE: Параметри системи → Клавіатура → Скорочення → "
+                       "Додати → Команда, встав її та признач клавішу.")
+
+    def delete(name, path):
+        if QMessageBox.question(win, "Видалити?", f"Видалити «{name}» назавжди?") == QMessageBox.Yes:
+            path.unlink(missing_ok=True)
+            keys.pop(name, None)
+            save()
+            rebuild()
+
+    def rebuild():
+        for shortcut in shortcuts:
+            shortcut.setEnabled(False)
+            shortcut.deleteLater()
+        shortcuts.clear()
+        host = QWidget()
+        grid = QGridLayout(host)
+        grid.setAlignment(Qt.AlignTop)
+        for row, (name, path) in enumerate(sound_files().items()):
+            actions = [("▶ " + name, lambda _=False, n=name: play(n)),
+                       (keys.get(name, "Клавіша"), lambda _=False, n=name: bind(n)),
+                       ("Команда", lambda _=False, n=name: copy(n))]
+            if path.parent.name == "sounds":
+                actions.append(("✕", lambda _=False, n=name, p=path: delete(n, p)))
+            for column, (text, action) in enumerate(actions):
+                button = QPushButton(text)
+                button.clicked.connect(action)
+                grid.addWidget(button, row, column)
+            if name in keys:  # клавіші, коли активне вікно OpenVoice
+                for window in (win, parent):
+                    shortcut = QShortcut(QKeySequence(keys[name]), window)
+                    shortcut.activated.connect(lambda n=name: play(n))
+                    shortcuts.append(shortcut)
+        scroll.setWidget(host)
+
+    def add():
+        chosen, _ = QFileDialog.getOpenFileNames(win, "Додати звуки", str(Path.home()),
+                                                 "Звуки (*.wav *.ogg *.flac *.mp3)")
+        for file in map(Path, chosen):
+            target, i = DATA / "sounds" / file.name, 2
+            while target.stem in sound_files() or target.exists():
+                target = DATA / "sounds" / f"{file.stem} {i}{file.suffix}"
+                i += 1
+            try:
+                shutil.copy(file, target)
+            except OSError as e:
+                status.setText(str(e))
+        rebuild()
+
+    volume = QSlider(Qt.Horizontal)
+    volume.setRange(0, 100)
+    volume.setValue(board.volume)
+    volume.valueChanged.connect(lambda v: setattr(board, "volume", v))
+    hear = QCheckBox("Чути звуки самому", checked=board.hear)
+    hear.toggled.connect(lambda v: setattr(board, "hear", v))
+    row = QHBoxLayout()
+    for text, action in (("Додати звук…", add), ("■ Зупинити всі", board.stop)):
+        button = QPushButton(text)
+        button.clicked.connect(action)
+        row.addWidget(button)
+    layout.addWidget(QLabel("Гучність звуків"))
+    layout.addWidget(volume)
+    layout.addWidget(hear)
+    layout.addLayout(row)
+    rebuild()
+    return win, play
+
+
+def serve(play, app):
+    """Приймає команди `--play` від системних гарячих клавіш."""
+    from PySide6.QtCore import QSocketNotifier
+    if send(""):  # вже є інший запущений екземпляр
+        return None
+    Path(SOCKET).unlink(missing_ok=True)
+    server = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+    server.bind(SOCKET)
+    server.setblocking(False)
+    notifier = QSocketNotifier(server.fileno(), QSocketNotifier.Read, app)
+
+    def receive():
+        name = server.recv(1024).decode(errors="replace")
+        if name:
+            play(name)
+
+    notifier.activated.connect(receive)
+    app.aboutToQuit.connect(lambda: Path(SOCKET).unlink(missing_ok=True))
+    return server
+
+
 STYLE = """
 QWidget { background: #11111b; color: #cdd6f4; font-size: 15px; }
 QLineEdit, QComboBox { background: #1e1e2e; border: 1px solid #313244; border-radius: 10px; padding: 10px; }
@@ -560,6 +812,7 @@ def main():
     left.addWidget(scroll)
 
     def stopped():
+        board.stop()
         engine.stop()
         start.setText("Увімкнути")
         hear.setChecked(False)
@@ -593,6 +846,14 @@ def main():
     signal.signal(signal.SIGINT, lambda *_: app.quit())
     signal.signal(signal.SIGTERM, lambda *_: app.quit())
     app.aboutToQuit.connect(engine.stop)
+
+    board = Board(engine)
+    sounds, play_sound = soundboard_window(board, win)
+    open_board = QPushButton("🔊 Саундборд")
+    open_board.clicked.connect(lambda: (sounds.show(), sounds.raise_()))
+    side.insertWidget(side.indexOf(start), open_board)
+    server = serve(play_sound, app)
+    app.aboutToQuit.connect(board.stop)
 
     cards["Звичайний"].setChecked(True)
     choose("Звичайний")
