@@ -39,17 +39,24 @@ class Pitch:
         return out
 
 
-# назва: (півтони, частота «робота» Гц, луна, рація, спотворення)
+# назва: (півтони, «робот» Гц, луна, рація, спотворення, тремтіння, приглушення)
 PRESETS = {
-    "Звичайний": (0, 0, 0, False, 1),
-    "Дитина": (6, 0, 0, False, 1),
-    "Бурундук": (10, 0, 0, False, 1),
-    "Демон": (-7, 0, 0.25, False, 3),
-    "Велетень": (-5, 0, 0, False, 1),
-    "Робот": (0, 60, 0, False, 1),
-    "Прибулець": (5, 180, 0.2, False, 1),
-    "Печера": (0, 0, 0.55, False, 1),
-    "Рація": (0, 0, 0, True, 4),
+    "Звичайний": (0, 0, 0, False, 1, 0, 0),
+    "Дитина": (6, 0, 0, False, 1, 0, 0),
+    "Бабуся": (3, 0, 0, False, 1, 0.9, 5),
+    "Дідусь": (-3, 0, 0, False, 1.5, 0.7, 8),
+    "Тоненький": (4, 0, 0, False, 1, 0, 0),
+    "Бас": (-4, 0, 0, False, 1, 0, 0),
+    "Бурундук": (10, 0, 0, False, 1, 0, 0),
+    "Велетень": (-7, 0, 0.15, False, 1, 0, 6),
+    "Демон": (-8, 35, 0.25, False, 3, 0, 0),
+    "Робот": (0, 60, 0, False, 1, 0, 0),
+    "Прибулець": (5, 180, 0.2, False, 1, 0.5, 0),
+    "Привид": (2, 0, 0.65, False, 1, 1.0, 10),
+    "Печера": (0, 0, 0.55, False, 1, 0, 0),
+    "Під водою": (-2, 0, 0.2, False, 1, 1.8, 40),
+    "Рація": (0, 0, 0, True, 4, 0, 0),
+    "Мегафон": (0, 0, 0.1, True, 8, 0, 0),
 }
 
 
@@ -59,15 +66,23 @@ class Effects:
         self.t = 0
         self.echo = np.zeros(int(RATE * 0.18))
         self.epos = 0
+        self.hist = np.zeros(64)    # для приглушення
         self.low = np.zeros(11)   # хвости фільтрів рації
         self.high = np.zeros(119)
 
-    def __call__(self, x, semitones, ring, echo, radio, drive):
-        y = self.pitch(x.astype(np.float64), semitones)
+    def __call__(self, x, semitones, ring, echo, radio, drive, tremor, muffle):
+        wobble = np.sin(2 * np.pi * 6 * self.t / RATE)  # тремтіння голосу, 6 Гц
+        y = self.pitch(x.astype(np.float64), semitones + tremor * wobble)
         n = len(y)
         if ring:
             y = y * np.sin(2 * np.pi * ring * (self.t + np.arange(n)) / RATE) * 1.4
+        if tremor:
+            y = y * (1 + 0.2 * tremor * np.sin(2 * np.pi * 6 * (self.t + np.arange(n)) / RATE))
         self.t += n
+        a = np.concatenate([self.hist, y])
+        self.hist = a[-64:]
+        if muffle:
+            y = np.convolve(a[-(n + muffle - 1):], np.ones(muffle) / muffle, "valid")
         if radio:
             a = np.concatenate([self.low, y])
             self.low = a[-11:]
@@ -150,8 +165,11 @@ def main():
     import tkinter as tk
     from tkinter import messagebox, ttk
 
+    BG, CARD, TEXT, ACCENT = "#11111b", "#1e1e2e", "#cdd6f4", "#7c5cff"
     root = tk.Tk()
     root.title("VoiceFX")
+    root.configure(bg=BG)
+    root.resizable(False, False)
     root.withdraw()
     missing = [c for c in ("pactl", "pacat") if not shutil.which(c)]
     if missing:
@@ -165,12 +183,23 @@ def main():
     default = pactl("get-default-source")
 
     engine = Engine()
-    frame = ttk.Frame(root, padding=12)
+    style = ttk.Style()
+    style.theme_use("clam")
+    style.configure("TCombobox", fieldbackground=CARD, background=CARD, foreground=TEXT,
+                    arrowcolor=TEXT, bordercolor=CARD, padding=8)
+    style.map("TCombobox", fieldbackground=[("readonly", CARD)], foreground=[("readonly", TEXT)])
+    frame = tk.Frame(root, bg=BG, padx=24, pady=20)
     frame.pack()
     mic = tk.StringVar(value=default if default in sources else sources[0])
     preset = tk.StringVar(value="Звичайний")
     semi = tk.DoubleVar(value=0)
     hear = tk.BooleanVar()
+    flat = dict(bd=0, relief="flat", highlightthickness=0, cursor="hand2", fg=TEXT,
+                activeforeground="white", font=("sans-serif", 11))
+
+    def label(text, size=10, color="#9399b2"):
+        tk.Label(frame, text=text, bg=BG, fg=color,
+                 font=("sans-serif", size, "bold")).pack(anchor="w", pady=(8, 4))
 
     def apply_pitch(*_):
         engine.settings = (round(semi.get()), *PRESETS[preset.get()][1:])
@@ -190,23 +219,30 @@ def main():
             engine.stop()
             messagebox.showerror("VoiceFX", getattr(e, "stderr", None) or str(e))
             return
-        button.config(state="disabled", text="Працює: обери VoiceFX_Mic у Discord")
+        button.config(state="disabled", text="● Працює: обери VoiceFX_Mic у Discord", bg="#1f6f4a")
         check.config(state="normal")
 
-    ttk.Label(frame, text="Мікрофон").pack(anchor="w")
-    ttk.Combobox(frame, textvariable=mic, values=sources, state="readonly", width=48).pack(pady=4)
-    grid = ttk.Frame(frame)
-    grid.pack(pady=8)
+    label("VoiceFX", 22, TEXT)
+    label("МІКРОФОН")
+    ttk.Combobox(frame, textvariable=mic, values=sources, state="readonly").pack(fill="x")
+    label("ГОЛОС")
+    grid = tk.Frame(frame, bg=BG)
+    grid.pack()
     for i, name in enumerate(PRESETS):
-        ttk.Radiobutton(grid, text=name, value=name, variable=preset, command=choose,
-                        style="Toolbutton", width=14).grid(row=i // 3, column=i % 3, padx=3, pady=3)
-    ttk.Label(frame, text="Висота голосу (півтони)").pack(anchor="w")
-    tk.Scale(frame, from_=-12, to=12, orient="horizontal", variable=semi,
-             command=apply_pitch, length=360).pack()
-    check = ttk.Checkbutton(frame, text="Чути себе", variable=hear, state="disabled",
-                            command=lambda: engine.listen(hear.get()))
-    check.pack(pady=4)
-    button = ttk.Button(frame, text="Увімкнути", command=start)
+        tk.Radiobutton(grid, text=name, value=name, variable=preset, command=choose,
+                       indicatoron=False, width=11, pady=14, bg=CARD, selectcolor=ACCENT,
+                       activebackground="#45475a", offrelief="flat", **flat
+                       ).grid(row=i // 4, column=i % 4, padx=4, pady=4)
+    label("ВИСОТА (ПІВТОНИ)")
+    tk.Scale(frame, from_=-12, to=12, orient="horizontal", variable=semi, command=apply_pitch,
+             bg=BG, troughcolor=CARD, activebackground="#9b82ff", fg=TEXT,
+             highlightthickness=0, bd=0, sliderrelief="flat").pack(fill="x")
+    check = tk.Checkbutton(frame, text="Чути себе (краще в навушниках)", variable=hear,
+                           state="disabled", bg=BG, selectcolor=CARD, activebackground=BG,
+                           command=lambda: engine.listen(hear.get()), **flat)
+    check.pack(anchor="w", pady=10)
+    button = tk.Button(frame, text="Увімкнути", command=start, bg=ACCENT, pady=12,
+                       activebackground="#9b82ff", disabledforeground="white", **flat)
     button.pack(fill="x")
 
     root.protocol("WM_DELETE_WINDOW", close)
