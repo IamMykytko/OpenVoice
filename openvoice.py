@@ -181,6 +181,19 @@ CATALOG = {
     "Рація": ("Ефекти", "📻", "#166534", "«Прийом, як чути?»", (0,0,0,1,4,0,0)),
     "Мегафон": ("Ефекти", "📢", "#be123c", "Гучно й перевантажено", (0,0,0.1,1,8,0,0)),
     "Телефон": ("Ефекти", "📞", "#0f766e", "Вузький звук зі слухавки", (0,0,0,1,1.2,0,0)),
+    "П'яничка": ("Приколи", "🥴", "#a21caf", "Голос гуляє туди-сюди", (-1,0,0.1,0,1,0,8,"drunk")),
+    "Йодль": ("Приколи", "🏔", "#0284c7", "Стрибає між низьким і високим", (1,0,0.2,0,1,0,0,"yodel")),
+    "Зажована платівка": ("Приколи", "💿", "#52525b", "Повторює шматочки слів", (0,0,0,0,1,0,0,"stutter")),
+    "8-біт герой": ("Приколи", "👾", "#7e22ce", "Як зі старої ігрової приставки", (3,0,0,0,1,0,0,"8bit")),
+    "Хор": ("Приколи", "🎶", "#b45309", "Співаєш одразу трьома голосами", (0,0,0.25,0,1,0,0,"chorus")),
+    "Вентилятор": ("Приколи", "🌀", "#0e7490", "«А-а-а» перед вентилятором", (0,0,0,0,1,0,0,"fan")),
+    "Гелій": ("Приколи", "🎈", "#e11d48", "Наче вдихнув із кульки", (8,0,0,0,1,0,0,"")),
+    "Коза": ("Приколи", "🐐", "#78716c", "Бе-е-е-кання замість мови", (4,0,0,0,1.5,2.5,0,"")),
+    "Качка": ("Приколи", "🦆", "#ca8a04", "Крякаючий носовий голос", (7,0,0,1,6,0,0,"")),
+    "Жабка": ("Приколи", "🐸", "#15803d", "Квакуча вібрація", (-2,35,0,0,2,0,6,"")),
+    "Оперна діва": ("Приколи", "🎭", "#9d174d", "Вібрато на весь зал", (5,0,0.4,0,1,1.3,0,"")),
+    "Великий Начальник": ("Приколи", "👔", "#1e3a8a", "Поважний бас на нараді", (-3,0,0.08,0,2,0,0,"")),
+    "Оголошення на вокзалі": ("Приколи", "🚉", "#374151", "«Увага!..» і нічого не зрозуміло", (0,0,0.5,1,3,0,3,"")),
 }
 PRESETS = {name: v[4] for name, v in CATALOG.items()}
 
@@ -191,19 +204,42 @@ class Effects:
         self.t = 0
         self.echo = np.zeros(int(RATE * 0.18))
         self.epos = 0
+        self.third, self.fifth = Pitch(), Pitch()  # для хору
+        self.held = np.zeros(3600)  # для платівки
         self.hist = np.zeros(64)    # для приглушення
         self.low = np.zeros(11)   # хвости фільтрів рації
         self.high = np.zeros(119)
 
-    def __call__(self, x, semitones, ring, echo, radio, drive, tremor, muffle):
+    def __call__(self, x, semitones, ring, echo, radio, drive, tremor, muffle, fx=""):
         wobble = np.sin(2 * np.pi * 6 * self.t / RATE)  # тремтіння голосу, 6 Гц
-        y = self.pitch(x.astype(np.float64), semitones + tremor * wobble)
+        bend = tremor * wobble
+        if fx == "drunk":
+            bend += 3 * np.sin(2 * np.pi * 0.7 * self.t / RATE)
+        elif fx == "yodel":
+            bend += 6 * (self.t // (RATE // 4) % 2)
+        x = x.astype(np.float64)
+        y = self.pitch(x, semitones + bend)
+        high, low = self.third(x, 4), self.fifth(x, -5)  # буфери завжди свіжі
+        if fx == "chorus":
+            y = (y + high + low) / 2
         n = len(y)
         if ring:
             y = y * np.sin(2 * np.pi * ring * (self.t + np.arange(n)) / RATE) * 1.4
         if tremor:
             y = y * (1 + 0.2 * tremor * np.sin(2 * np.pi * 6 * (self.t + np.arange(n)) / RATE))
         self.t += n
+        clock = self.t - n + np.arange(n)
+        if fx == "8bit":
+            y = np.round(y[np.arange(n) // 8 * 8] * 10) / 10
+        elif fx == "fan":
+            y = y * np.where(np.sin(2 * np.pi * 16 * clock / RATE) > 0, 1.0, 0.25)
+        elif fx == "stutter":
+            size, pos = len(self.held), clock % (RATE // 2)
+            first = pos < size
+            self.held[pos[first]] = y[first]
+            again = (pos >= size) & (pos < 3 * size)
+            y = y.copy()
+            y[again] = self.held[pos[again] % size]
         a = np.concatenate([self.hist, y])
         self.hist = a[-64:]
         if muffle:
